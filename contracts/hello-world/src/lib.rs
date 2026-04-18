@@ -7,13 +7,9 @@ use soroban_sdk::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OrderStatus {
     Requested,
-    Confirmed,
-    PaidPartial,
-    PaidFull,
-    Purchased,
-    Received,
-    Shipped,
+    Accepted,
     Done,
+    Cancelled,
 }
 
 #[contracttype]
@@ -33,30 +29,7 @@ pub struct Order {
     pub product_ref: String,
     pub detail: String,
     pub item_price: i128,
-    pub service_fee: i128,
-    pub shipping_cost: i128,
-    pub total_cost: i128,
-    pub paid_amount: i128,
     pub status: OrderStatus,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Payment {
-    pub id: u64,
-    pub order_id: u64,
-    pub amount: i128,
-    pub reference: String,
-    pub ledger: u32,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Shipment {
-    pub order_id: u64,
-    pub courier: String,
-    pub tracking_number: String,
-    pub ledger: u32,
 }
 
 #[contracttype]
@@ -64,13 +37,10 @@ pub struct Shipment {
 pub enum DataKey {
     NextCustomerId,
     NextOrderId,
-    NextPaymentId,
     Customer(u64),
     CustomerIds,
     Order(u64),
     OrderIds,
-    Payments(u64),
-    Shipment(u64),
 }
 
 #[contracterror]
@@ -81,8 +51,6 @@ pub enum ContractError {
     OrderNotFound = 2,
     InvalidAmount = 3,
     InvalidStatusTransition = 4,
-    PriceNotConfirmed = 5,
-    ShipmentNotFound = 6,
 }
 
 #[contract]
@@ -134,8 +102,16 @@ impl JastipContract {
         customers
     }
 
-    pub fn create_order(env: Env, customer_id: u64, product_ref: String, detail: String) -> u64 {
+    pub fn create_order(
+        env: Env,
+        customer_id: u64,
+        product_ref: String,
+        detail: String,
+        item_price: i128,
+    ) -> u64 {
         load_customer(&env, customer_id);
+        ensure_non_negative(&env, item_price);
+
         let order_id = next_id(&env, DataKey::NextOrderId);
 
         let order = Order {
@@ -143,11 +119,7 @@ impl JastipContract {
             customer_id,
             product_ref,
             detail,
-            item_price: 0,
-            service_fee: 0,
-            shipping_cost: 0,
-            total_cost: 0,
-            paid_amount: 0,
+            item_price,
             status: OrderStatus::Requested,
         };
 
@@ -184,132 +156,36 @@ impl JastipContract {
         orders
     }
 
-    pub fn confirm_order(
-        env: Env,
-        order_id: u64,
-        item_price: i128,
-        service_fee: i128,
-        shipping_cost: i128,
-    ) -> Order {
+    pub fn set_order_price(env: Env, order_id: u64, item_price: i128) -> Order {
         ensure_non_negative(&env, item_price);
-        ensure_non_negative(&env, service_fee);
-        ensure_non_negative(&env, shipping_cost);
 
         let mut order = load_order(&env, order_id);
-        update_status(&env, &mut order, OrderStatus::Confirmed);
-
-        order.item_price = item_price;
-        order.service_fee = service_fee;
-        order.shipping_cost = shipping_cost;
-        order.total_cost = item_price + service_fee + shipping_cost;
-        save_order(&env, &order);
-
-        order
-    }
-
-    pub fn record_payment(env: Env, order_id: u64, amount: i128, reference: String) -> Payment {
-        if amount <= 0 {
-            panic_with_error!(&env, ContractError::InvalidAmount);
-        }
-
-        let mut order = load_order(&env, order_id);
-        if order.total_cost <= 0 {
-            panic_with_error!(&env, ContractError::PriceNotConfirmed);
-        }
-
-        let allowed =
-            order.status == OrderStatus::Confirmed || order.status == OrderStatus::PaidPartial;
-        if !allowed {
+        if order.status != OrderStatus::Requested {
             panic_with_error!(&env, ContractError::InvalidStatusTransition);
         }
 
-        let payment_id = next_id(&env, DataKey::NextPaymentId);
-        let payment = Payment {
-            id: payment_id,
-            order_id,
-            amount,
-            reference,
-            ledger: env.ledger().sequence(),
-        };
-
-        let mut payments: Vec<Payment> = env
-            .storage()
-            .instance()
-            .get(&DataKey::Payments(order_id))
-            .unwrap_or(Vec::new(&env));
-        payments.push_back(payment.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::Payments(order_id), &payments);
-
-        order.paid_amount += amount;
-        if order.paid_amount >= order.total_cost {
-            update_status(&env, &mut order, OrderStatus::PaidFull);
-        } else if order.status == OrderStatus::Confirmed {
-            update_status(&env, &mut order, OrderStatus::PaidPartial);
-        }
-
-        save_order(&env, &order);
-        payment
-    }
-
-    pub fn get_order_payments(env: Env, order_id: u64) -> Vec<Payment> {
-        load_order(&env, order_id);
-        env.storage()
-            .instance()
-            .get(&DataKey::Payments(order_id))
-            .unwrap_or(Vec::new(&env))
-    }
-
-    pub fn mark_purchased(env: Env, order_id: u64) -> Order {
-        let mut order = load_order(&env, order_id);
-        update_status(&env, &mut order, OrderStatus::Purchased);
+        order.item_price = item_price;
         save_order(&env, &order);
         order
     }
 
-    pub fn mark_received(env: Env, order_id: u64) -> Order {
+    pub fn accept_order(env: Env, order_id: u64) -> Order {
         let mut order = load_order(&env, order_id);
-        update_status(&env, &mut order, OrderStatus::Received);
+        update_status(&env, &mut order, OrderStatus::Accepted);
         save_order(&env, &order);
         order
     }
 
-    pub fn set_shipment(
-        env: Env,
-        order_id: u64,
-        courier: String,
-        tracking_number: String,
-    ) -> Shipment {
-        let mut order = load_order(&env, order_id);
-        update_status(&env, &mut order, OrderStatus::Shipped);
-
-        let shipment = Shipment {
-            order_id,
-            courier,
-            tracking_number,
-            ledger: env.ledger().sequence(),
-        };
-
-        env.storage()
-            .instance()
-            .set(&DataKey::Shipment(order_id), &shipment);
-        save_order(&env, &order);
-
-        shipment
-    }
-
-    pub fn get_shipment(env: Env, order_id: u64) -> Shipment {
-        load_order(&env, order_id);
-        env.storage()
-            .instance()
-            .get(&DataKey::Shipment(order_id))
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::ShipmentNotFound))
-    }
-
-    pub fn mark_done(env: Env, order_id: u64) -> Order {
+    pub fn complete_order(env: Env, order_id: u64) -> Order {
         let mut order = load_order(&env, order_id);
         update_status(&env, &mut order, OrderStatus::Done);
+        save_order(&env, &order);
+        order
+    }
+
+    pub fn cancel_order(env: Env, order_id: u64) -> Order {
+        let mut order = load_order(&env, order_id);
+        update_status(&env, &mut order, OrderStatus::Cancelled);
         save_order(&env, &order);
         order
     }
@@ -355,16 +231,9 @@ fn update_status(env: &Env, order: &mut Order, next_status: OrderStatus) {
 fn is_valid_transition(current: &OrderStatus, next: &OrderStatus) -> bool {
     matches!(
         (current, next),
-        (OrderStatus::Requested, OrderStatus::Confirmed)
-            | (OrderStatus::Confirmed, OrderStatus::PaidPartial)
-            | (OrderStatus::Confirmed, OrderStatus::PaidFull)
-            | (OrderStatus::PaidPartial, OrderStatus::PaidPartial)
-            | (OrderStatus::PaidPartial, OrderStatus::PaidFull)
-            | (OrderStatus::PaidPartial, OrderStatus::Purchased)
-            | (OrderStatus::PaidFull, OrderStatus::Purchased)
-            | (OrderStatus::Purchased, OrderStatus::Received)
-            | (OrderStatus::Received, OrderStatus::Shipped)
-            | (OrderStatus::Shipped, OrderStatus::Done)
+        (OrderStatus::Requested, OrderStatus::Accepted)
+            | (OrderStatus::Requested, OrderStatus::Cancelled)
+            | (OrderStatus::Accepted, OrderStatus::Done)
     )
 }
 
