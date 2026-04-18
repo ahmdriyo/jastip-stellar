@@ -1,28 +1,35 @@
-import { useState, useEffect, useCallback } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Networks,
   BASE_FEE,
-  TransactionBuilder,
   Contract,
-  scValToNative,
   Keypair,
+  Networks,
+  TransactionBuilder,
   Account,
   rpc,
-  Asset,
+  scValToNative,
 } from "@stellar/stellar-sdk";
 import {
-  isConnected,
   getAddress,
+  isConnected,
   requestAccess,
   signTransaction,
 } from "@stellar/freighter-api";
 
-const RPC_URL = import.meta.env.VITE_RPC_URL || "https://soroban-testnet.stellar.org";
-const NETWORK = Networks.TESTNET;
-const server = new rpc.Server(RPC_URL);
+const DEFAULT_RPC_URL = "https://soroban-testnet.stellar.org";
+const DEFAULT_HORIZON_URL = "https://horizon-testnet.stellar.org";
+const NETWORK_PASSPHRASE = Networks.TESTNET;
 
 export function useContract() {
-  const contract = new Contract(import.meta.env.VITE_CONTRACT_ID);
+  const rpcUrl = import.meta.env.VITE_RPC_URL || DEFAULT_RPC_URL;
+  const horizonUrl = import.meta.env.VITE_HORIZON_URL || DEFAULT_HORIZON_URL;
+  const contractId = (import.meta.env.VITE_CONTRACT_ID || "").trim();
+
+  const server = useMemo(() => new rpc.Server(rpcUrl), [rpcUrl]);
+  const contract = useMemo(
+    () => (contractId ? new Contract(contractId) : null),
+    [contractId]
+  );
 
   const [publicKey, setPublicKey] = useState(null);
   const [walletLoading, setWalletLoading] = useState(false);
@@ -31,73 +38,83 @@ export function useContract() {
   const [txLoading, setTxLoading] = useState(false);
   const [txError, setTxError] = useState(null);
   const [txSuccess, setTxSuccess] = useState(null);
+  const [xlmBalance, setXlmBalance] = useState(null);
   const [manuallyDisconnected, setManuallyDisconnected] = useState(
     () => localStorage.getItem("wallet_disconnected") === "true"
   );
-  const [xlmBalance, setXlmBalance] = useState(null);
 
-  const isWalletConnected = !!publicKey;
+  const isWalletConnected = Boolean(publicKey);
 
-  // Check Freighter on mount + poll every second to detect wallet changes
   useEffect(() => {
-    async function check() {
+    let disposed = false;
+
+    async function refreshConnection() {
       try {
-        const res = await isConnected();
-        setFreighterInstalled(!!res);
-        if (res?.isConnected && !manuallyDisconnected) {
-          const key = await getAddress();
-          if (key?.address) setPublicKey(key.address);
+        const status = await isConnected();
+        setFreighterInstalled(Boolean(status));
+
+        if (!status?.isConnected) {
+          if (!disposed) {
+            setPublicKey(null);
+          }
+          return;
+        }
+
+        if (manuallyDisconnected) {
+          return;
+        }
+
+        const addressResult = await getAddress();
+        if (!disposed && addressResult?.address) {
+          setPublicKey((current) => {
+            if (current !== addressResult.address) {
+              return addressResult.address;
+            }
+            return current;
+          });
         }
       } catch {
-        setFreighterInstalled(false);
+        if (!disposed) {
+          setFreighterInstalled(false);
+          setPublicKey(null);
+        }
       }
     }
 
-    check();
+    refreshConnection();
+    const intervalId = setInterval(refreshConnection, 3000);
 
-    const interval = setInterval(async () => {
-      try {
-        const res = await isConnected();
-        if (res?.isConnected && !manuallyDisconnected) {
-          const key = await getAddress();
-          if (key?.address) {
-            setPublicKey((prev) => {
-              if (prev !== key.address) return key.address;
-              return prev;
-            });
-          }
-        } else if (!res?.isConnected) {
-          setPublicKey(null);
-        }
-      } catch {
-        setPublicKey(null);
-      }
-    }, 1000);
-
-    return () => clearInterval(interval);
+    return () => {
+      disposed = true;
+      clearInterval(intervalId);
+    };
   }, [manuallyDisconnected]);
 
-  // Connect wallet via Freighter
   const connectWallet = useCallback(async () => {
     setWalletLoading(true);
     setWalletError(null);
+
     localStorage.removeItem("wallet_disconnected");
     setManuallyDisconnected(false);
+
     try {
       await requestAccess();
-      const key = await getAddress();
-      if (!key?.address) throw new Error("Failed to get public key");
-      setPublicKey(key.address);
-      return key.address;
-    } catch (err) {
-      setWalletError(err.message);
-      throw err;
+      const result = await getAddress();
+      if (!result?.address) {
+        throw new Error("Gagal mengambil alamat wallet.");
+      }
+
+      setPublicKey(result.address);
+      return result.address;
+    } catch (error) {
+      const message = error?.message || "Tidak bisa connect ke Freighter.";
+      setWalletError(message);
+      throw error;
     } finally {
       setWalletLoading(false);
     }
   }, []);
 
-  // Disconnect wallet - clears local state and stops polling override
   const disconnectWallet = useCallback(() => {
     localStorage.setItem("wallet_disconnected", "true");
     setManuallyDisconnected(true);
@@ -107,135 +124,185 @@ export function useContract() {
     setTxSuccess(null);
   }, []);
 
-  // Get XLM balance of connected wallet
-  const getXLMBalance = useCallback(async (address) => {
-    try {
-      const response = await fetch(
-        `https://horizon-testnet.stellar.org/accounts/${address || publicKey}`
-      );
-      const data = await response.json();
-      const balance = data.balances?.find((b) => b.asset_type === "native");
-      return balance ? balance.balance : "0";
-    } catch (err) {
-      console.error("getXLMBalance error:", err);
-      return "0";
-    }
-  }, [publicKey]);
+  const getXLMBalance = useCallback(
+    async (address) => {
+      const target = address || publicKey;
+      if (!target) {
+        return "0";
+      }
+
+      try {
+        const response = await fetch(`${horizonUrl}/accounts/${target}`);
+        if (!response.ok) {
+          return "0";
+        }
+
+        const data = await response.json();
+        const balance = data.balances?.find((item) => item.asset_type === "native");
+        return balance?.balance || "0";
+      } catch {
+        return "0";
+      }
+    },
+    [horizonUrl, publicKey]
+  );
 
   useEffect(() => {
-    if (publicKey) {
-      getXLMBalance(publicKey).then(setXlmBalance);
-    } else {
-      setXlmBalance(null);
+    let active = true;
+
+    async function syncBalance() {
+      if (!publicKey) {
+        setXlmBalance(null);
+        return;
+      }
+
+      const balance = await getXLMBalance(publicKey);
+      if (active) {
+        setXlmBalance(balance);
+      }
     }
-  }, [publicKey]);
 
-  // Read data from contract (no wallet needed, no fees)
-  //
-  // Usage:
-  //   const notes = await readContract("get_notes")
-  //   const item  = await readContract("get_item", [
-  //     nativeToScVal(id, { type: "u64" })
-  //   ])
-  const readContract = useCallback(async (functionName, args = []) => {
-    try {
-      const keypair = Keypair.random();
-      const account = new Account(keypair.publicKey(), "0");
+    syncBalance();
 
-      const tx = new TransactionBuilder(account, {
-        fee: BASE_FEE,
-        networkPassphrase: NETWORK,
-      })
-        .addOperation(contract.call(functionName, ...args))
-        .setTimeout(30)
-        .build();
+    return () => {
+      active = false;
+    };
+  }, [getXLMBalance, publicKey]);
 
-      const result = await server.simulateTransaction(tx);
-      if (rpc.Api.isSimulationError(result)) throw new Error(result.error);
+  const readContract = useCallback(
+    async (functionName, args = []) => {
+      if (!contract) {
+        throw new Error("VITE_CONTRACT_ID belum diatur di file .env.");
+      }
 
-      return scValToNative(result.result?.retval);
-    } catch (err) {
-      console.error(`readContract(${functionName}) error:`, err);
-      throw err;
-    }
-  }, []);
+      try {
+        const random = Keypair.random();
+        const simulationAccount = new Account(random.publicKey(), "0");
 
-  // Write data to contract (requires wallet, triggers Freighter popup)
-  //
-  // Usage:
-  //   await writeContract("create_note", [
-  //     nativeToScVal("Title",   { type: "string" }),
-  //     nativeToScVal("Content", { type: "string" }),
-  //   ])
-  //   await writeContract("delete_note", [
-  //     nativeToScVal(id, { type: "u64" })
-  //   ])
-  const writeContract = useCallback(async (functionName, args = []) => {
-    if (!publicKey) throw new Error("Wallet not connected");
-    setTxLoading(true);
-    setTxError(null);
-    setTxSuccess(null);
-    try {
-      const account = await server.getAccount(publicKey);
-      const tx = new TransactionBuilder(account, {
-        fee: BASE_FEE,
-        networkPassphrase: NETWORK,
-      })
-        .addOperation(contract.call(functionName, ...args))
-        .setTimeout(30)
-        .build();
+        const transaction = new TransactionBuilder(simulationAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: NETWORK_PASSPHRASE,
+        })
+          .addOperation(contract.call(functionName, ...args))
+          .setTimeout(30)
+          .build();
 
-      const simResult = await server.simulateTransaction(tx);
-      if (rpc.Api.isSimulationError(simResult)) throw new Error(simResult.error);
+        const simulation = await server.simulateTransaction(transaction);
+        if (rpc.Api.isSimulationError(simulation)) {
+          throw new Error(simulation.error);
+        }
 
-      const preparedTx = rpc.assembleTransaction(tx, simResult).build();
+        return scValToNative(simulation.result?.retval);
+      } catch (error) {
+        throw new Error(
+          error?.message || `Gagal membaca fungsi kontrak: ${functionName}`
+        );
+      }
+    },
+    [contract, server]
+  );
 
-      const signResult = await signTransaction(preparedTx.toXDR(), {
-        network: "TESTNET",
-        networkPassphrase: NETWORK,
-      });
-      if (signResult.error) throw new Error(signResult.error);
+  const writeContract = useCallback(
+    async (functionName, args = []) => {
+      if (!contract) {
+        throw new Error("VITE_CONTRACT_ID belum diatur di file .env.");
+      }
 
-      const signedTx = TransactionBuilder.fromXDR(signResult.signedTxXdr, NETWORK);
-      const submitResult = await server.sendTransaction(signedTx);
-      if (submitResult.status === "ERROR") throw new Error("Submit failed: " + submitResult.errorResult);
+      if (!publicKey) {
+        throw new Error("Wallet belum terhubung.");
+      }
 
-      const confirmation = await waitConfirmation(submitResult.hash);
-      setTxSuccess(confirmation.hash);
-      return confirmation;
-    } catch (err) {
-      setTxError(err.message);
-      throw err;
-    } finally {
-      setTxLoading(false);
-    }
-  }, [publicKey]);
+      setTxLoading(true);
+      setTxError(null);
+      setTxSuccess(null);
 
-  // Poll for transaction confirmation
-  async function waitConfirmation(hash, maxTry = 20) {
-    for (let i = 0; i < maxTry; i++) {
-      const res = await server.getTransaction(hash);
-      if (res.status === "SUCCESS") return { success: true, hash };
-      if (res.status === "FAILED") throw new Error("Transaction failed: " + hash);
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-    throw new Error("Transaction confirmation timeout");
-  }
+      try {
+        const account = await server.getAccount(publicKey);
+
+        const transaction = new TransactionBuilder(account, {
+          fee: BASE_FEE,
+          networkPassphrase: NETWORK_PASSPHRASE,
+        })
+          .addOperation(contract.call(functionName, ...args))
+          .setTimeout(30)
+          .build();
+
+        const simulation = await server.simulateTransaction(transaction);
+        if (rpc.Api.isSimulationError(simulation)) {
+          throw new Error(simulation.error);
+        }
+
+        const prepared = rpc.assembleTransaction(transaction, simulation).build();
+
+        const signResult = await signTransaction(prepared.toXDR(), {
+          network: "TESTNET",
+          networkPassphrase: NETWORK_PASSPHRASE,
+          address: publicKey,
+        });
+
+        if (signResult.error) {
+          throw new Error(signResult.error);
+        }
+
+        const signedTransaction = TransactionBuilder.fromXDR(
+          signResult.signedTxXdr,
+          NETWORK_PASSPHRASE
+        );
+
+        const submission = await server.sendTransaction(signedTransaction);
+        if (submission.status === "ERROR") {
+          throw new Error("Transaksi gagal dikirim.");
+        }
+
+        const confirmation = await waitForConfirmation(server, submission.hash);
+        setTxSuccess(confirmation.hash);
+        return confirmation;
+      } catch (error) {
+        const message = error?.message || "Transaksi kontrak gagal.";
+        setTxError(message);
+        throw new Error(message);
+      } finally {
+        setTxLoading(false);
+      }
+    },
+    [contract, publicKey, server]
+  );
 
   return {
+    contractId,
+    rpcUrl,
     publicKey,
     isWalletConnected,
     freighterInstalled,
     walletLoading,
     walletError,
     xlmBalance,
-    getXLMBalance,
-    connectWallet,
-    disconnectWallet,
-    readContract,
-    writeContract,
     txLoading,
     txError,
     txSuccess,
+    connectWallet,
+    disconnectWallet,
+    getXLMBalance,
+    readContract,
+    writeContract,
   };
+}
+
+async function waitForConfirmation(server, hash, maxTry = 25) {
+  for (let attempt = 0; attempt < maxTry; attempt += 1) {
+    const result = await server.getTransaction(hash);
+    if (result.status === "SUCCESS") {
+      return { success: true, hash };
+    }
+
+    if (result.status === "FAILED") {
+      throw new Error("Transaksi gagal dikonfirmasi.");
+    }
+
+    await new Promise((resolve) => {
+      setTimeout(resolve, 2000);
+    });
+  }
+
+  throw new Error("Timeout konfirmasi transaksi.");
 }
